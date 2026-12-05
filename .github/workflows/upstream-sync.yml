@@ -1,0 +1,208 @@
+name: JOGS - Upstream release sync
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      validate_current:
+        description: 'Validate current main only, without an update or PR'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jogs-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'slimpdev/cloud-mail' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      candidate: ${{ steps.prepare.outputs.candidate }}
+      branch: ${{ steps.prepare.outputs.branch }}
+      release: ${{ steps.prepare.outputs.release }}
+      upstream: ${{ steps.prepare.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check latest stable release and prepare merge
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATE_CURRENT: ${{ inputs.validate_current || false }}
+        run: |
+          set -euo pipefail
+          base="$(git rev-parse HEAD)"
+          if [[ "$VALIDATE_CURRENT" == true ]]; then
+            echo "candidate=$base" >> "$GITHUB_OUTPUT"
+            echo "Manual validation of current main: $base" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          tag="$(gh api repos/maillab/cloud-mail/releases/latest --jq '.tag_name')"
+          git check-ref-format "refs/tags/$tag"
+          git fetch --no-tags https://github.com/maillab/cloud-mail.git "refs/tags/$tag:refs/jogs-upstream/release"
+          upstream="$(git rev-parse 'refs/jogs-upstream/release^{commit}')"
+          if git merge-base --is-ancestor "$upstream" "$base"; then
+            printf 'Already up to date: %s (%s)\n' "$tag" "$upstream" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="upstream-sync/$upstream"
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "$branch" --json url --jq '.[0].url // empty')"
+          if [[ -n "$existing" ]]; then
+            printf 'Update PR already open: %s\n' "$existing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git -c core.hooksPath=/dev/null merge --no-ff --no-edit "$upstream"; then
+            echo '::error::Upstream merge requires manual conflict resolution. Production unchanged.'
+            {
+              echo '### Manual merge required'
+              printf 'Release: %s (%s)\n\n' "$tag" "$upstream"
+              echo 'Conflicting paths:'
+              git diff --name-only --diff-filter=U
+            } >> "$GITHUB_STEP_SUMMARY"
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Do not silently overwrite local customizations or import upstream workflows.
+          protected=(mail-worker/wrangler.toml mail-vue/src/components/shadow-html/index.vue .github/workflows .github/actions AGENTS.md JOGS_CUSTOMIZATIONS.md)
+          if ! git diff --quiet "$base" HEAD -- "${protected[@]}"; then
+            echo '::error::Protected JOGS files changed; review and port the upstream changes manually.'
+            {
+              echo '### Protected files changed; automatic update stopped'
+              printf 'Release: %s (%s)\n\n' "$tag" "$upstream"
+              git diff --name-only "$base" HEAD -- "${protected[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          # Reuse an identical candidate after a failed PR creation; never force-push.
+          if [[ -n "$(git ls-remote --heads origin "refs/heads/$branch")" ]]; then
+            git fetch --no-tags origin "refs/heads/$branch"
+            candidate="$(git rev-parse FETCH_HEAD)"
+            if ! git diff --quiet HEAD "$candidate" || ! git merge-base --is-ancestor "$base" "$candidate" || ! git merge-base --is-ancestor "$upstream" "$candidate"; then
+              echo '::error::Existing update branch differs. Review it manually; no overwrite.'
+              exit 1
+            fi
+          else
+            candidate="$(git rev-parse HEAD)"
+            gh auth setup-git
+            git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$branch"
+          fi
+          {
+            echo "candidate=$candidate"
+            echo "branch=$branch"
+            echo "release=$tag"
+            echo "upstream=$upstream"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Prepared release %s at %s; production unchanged.\n' "$tag" "$candidate" >> "$GITHUB_STEP_SUMMARY"
+
+  validate:
+    needs: prepare
+    if: needs.prepare.outputs.candidate != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.candidate }}
+          persist-credentials: false
+      - name: Check production configuration and custom dark mode
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          config = tomllib.loads(pathlib.Path("mail-worker/wrangler.toml").read_text())
+          assert config["name"] == "cloud-mail"
+          assert config["keep_vars"] is True
+          def binding(section, name, key="binding"):
+              return next(row for row in config[section] if row[key] == name)
+          db = binding("d1_databases", "db")
+          assert db["database_name"] == "jogs-mail-db"
+          assert db["database_id"] == "82582cc0-54e6-4c87-9b78-e0be436594bd"
+          assert binding("kv_namespaces", "kv")["id"] == "55bf40a5b3db43478dbd78354b370423"
+          assert binding("r2_buckets", "r2")["bucket_name"] == "jogs-mail-attachments"
+          assert any(x["name"] == "ws" and x["class_name"] == "MailHub" for x in config["durable_objects"]["bindings"])
+          assert binding("send_email", "forward", "name")
+          assert config["ai"]["binding"] == "ai"
+          assert config["assets"]["binding"] == "assets"
+          assert not any(key in config.get("vars", {}) for key in ("jwt_secret", "password"))
+          html = pathlib.Path("mail-vue/src/components/shadow-html/index.vue").read_text()
+          for marker in ("adaptDarkAppearance", "showOriginal", "Original appearance", "content: none !important;", "sanitizeEmailHtml(props.html)"):
+              assert marker in html, f"Missing custom UI marker: {marker}"
+          print("Production bindings, secret handling and custom rendering checks passed.")
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        run: |
+          npm install --global pnpm@10.11.0
+          pnpm --dir mail-vue install --frozen-lockfile
+          pnpm --dir mail-worker install --frozen-lockfile
+      - name: Build frontend and Worker without deployment
+        working-directory: mail-worker
+        env:
+          CI: 'true'
+          WRANGLER_SEND_METRICS: 'false'
+        run: pnpm exec wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-bundle"
+
+  propose:
+    needs: [prepare, validate]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.branch != '' && (needs.validate.result == 'success' || needs.validate.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Create review-only PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          RELEASE: ${{ needs.prepare.outputs.release }}
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+          VALIDATION: ${{ needs.validate.result }}
+        run: |
+          set -euo pipefail
+          actual="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq '.object.sha')"
+          [[ "$actual" == "$CANDIDATE" ]] || { echo '::error::Candidate branch changed after validation.'; exit 1; }
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "$BRANCH" --json url --jq '.[0].url // empty')"
+          if [[ -n "$existing" ]]; then
+            printf 'Existing PR: %s\n' "$existing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          body="$RUNNER_TEMP/upstream-pr.md"
+          {
+            printf 'Upstream stable release: %s\n\nUpstream commit: %s\n\nValidated candidate: %s\n\nValidation: **%s**\n\n' "$RELEASE" "$UPSTREAM" "$CANDIDATE" "$VALIDATION"
+            printf 'Workflow run: %s/%s/actions/runs/%s\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            echo 'Review upstream release notes, security changes and D1 migrations. Back up D1/R2 before schema changes.'
+            echo 'Merge using a merge commit (not squash/rebase) to preserve upstream ancestry.'
+            echo 'Do not merge if validation failed or if the branch/base changed since validation without rechecking.'
+            echo 'Merging into main triggers the existing Cloudflare production deployment. No deployment or migration is performed by this workflow.'
+          } > "$body"
+          args=()
+          if [[ "$VALIDATION" != success ]]; then args+=(--draft); fi
+          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "JOGS: update Cloud Mail to $RELEASE" --body-file "$body" "${args[@]}")"
+          printf 'Review PR: %s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
